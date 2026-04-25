@@ -1,0 +1,333 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>AI 运动教练 - 实时姿态检测</title>
+
+  <!-- MediaPipe Pose (UMD 版本, 通过 jsDelivr CDN) -->
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils/drawing_utils.js" crossorigin="anonymous"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/pose/pose.js" crossorigin="anonymous"></script>
+
+  <style>
+    /* ========== 基础重置 ========== */
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+
+    html, body {
+      width: 100%;
+      height: 100%;
+      background: #0f1115;
+      color: #f0f0f0;
+      font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Microsoft YaHei", sans-serif;
+      overflow: hidden;
+    }
+
+    /* ========== 页面容器 ========== */
+    .app {
+      width: 100vw;
+      height: 100vh;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: flex-start;
+      padding: 12px;
+      gap: 12px;
+    }
+
+    header {
+      width: 100%;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+
+    h1 {
+      font-size: 18px;
+      font-weight: 600;
+      letter-spacing: 1px;
+    }
+
+    #status {
+      font-size: 13px;
+      color: #9aa0a6;
+    }
+
+    /* ========== 视频区 ========== */
+    .stage {
+      position: relative;
+      width: 100%;
+      flex: 1;
+      min-height: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      background: #000;
+      border-radius: 12px;
+      overflow: hidden;
+    }
+
+    /* 视频元素隐藏，仅作数据源 */
+    #video {
+      display: none;
+    }
+
+    /* Canvas 自适应且保持比例 */
+    #canvas {
+      max-width: 100%;
+      max-height: 100%;
+      width: auto;
+      height: auto;
+      object-fit: contain;
+      display: block;
+    }
+
+    /* ========== 运动模式按钮 ========== */
+    .modes {
+      width: 100%;
+      display: flex;
+      gap: 10px;
+      justify-content: center;
+      flex-wrap: wrap;
+    }
+
+    .mode-btn {
+      flex: 1 1 100px;
+      min-height: 48px;
+      min-width: 96px;
+      padding: 12px 16px;
+      font-size: 16px;
+      font-weight: 600;
+      color: #fff;
+      background: linear-gradient(135deg, #2a7fff, #0052cc);
+      border: none;
+      border-radius: 10px;
+      cursor: pointer;
+      transition: transform 0.1s ease, box-shadow 0.2s ease, background 0.2s ease;
+      -webkit-tap-highlight-color: transparent;
+      user-select: none;
+    }
+
+    .mode-btn:hover { box-shadow: 0 4px 14px rgba(42,127,255,0.4); }
+    .mode-btn:active { transform: scale(0.96); }
+    .mode-btn.active {
+      background: linear-gradient(135deg, #ff6b35, #e63946);
+      box-shadow: 0 4px 14px rgba(230,57,70,0.5);
+    }
+
+    /* ========== 响应式适配 ========== */
+    /* 手机竖屏 */
+    @media (max-width: 640px) and (orientation: portrait) {
+      h1 { font-size: 16px; }
+      #status { width: 100%; font-size: 12px; }
+      .modes { gap: 8px; }
+      .mode-btn {
+        font-size: 15px;
+        min-height: 48px;
+        padding: 10px 8px;
+      }
+    }
+
+    /* 电脑横屏 / 横屏 */
+    @media (orientation: landscape) and (min-width: 800px) {
+      .app { padding: 16px; gap: 16px; }
+      h1 { font-size: 22px; }
+      .mode-btn { flex: 0 1 180px; }
+    }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <header>
+      <h1>AI 运动教练 · 实时姿态检测</h1>
+      <div id="status">正在加载模型…</div>
+    </header>
+
+    <div class="stage">
+      <video id="video" playsinline muted autoplay></video>
+      <canvas id="canvas"></canvas>
+    </div>
+
+    <div class="modes">
+      <button class="mode-btn" data-mode="jump_rope">跳绳</button>
+      <button class="mode-btn" data-mode="pushup">俯卧撑</button>
+      <button class="mode-btn" data-mode="squat">深蹲</button>
+    </div>
+  </div>
+
+  <script>
+    /* ========================================================
+     * 配置区 (所有可调参数集中在此处)
+     * ====================================================== */
+    const CONFIG = {
+      // 摄像头输入分辨率
+      CAMERA_WIDTH: 640,
+      CAMERA_HEIGHT: 480,
+
+      // 帧率上限 (fps)
+      TARGET_FPS: 30,
+
+      // 关键点绘制样式
+      LANDMARK_COLOR: '#FF3B30',      // 关键点颜色(红)
+      LANDMARK_RADIUS: 4,              // 关键点半径(像素)
+
+      // 骨架连线样式
+      CONNECTION_COLOR: '#00E5FF',     // 连线颜色(青)
+      CONNECTION_WIDTH: 3,             // 连线宽度(像素)
+
+      // 检测阈值
+      MIN_DETECTION_CONFIDENCE: 0.5,   // 姿态检测最低置信度
+      MIN_TRACKING_CONFIDENCE: 0.5,    // 关键点跟踪最低置信度
+      LANDMARK_VISIBILITY_THRESHOLD: 0.5, // 关键点可见度阈值(低于则不绘制)
+
+      // MediaPipe Pose 模型复杂度: 0=轻量 1=平衡 2=精准
+      MODEL_COMPLEXITY: 1,
+    };
+
+    /* ========================================================
+     * DOM 元素
+     * ====================================================== */
+    const videoEl  = document.getElementById('video');
+    const canvasEl = document.getElementById('canvas');
+    const ctx      = canvasEl.getContext('2d');
+    const statusEl = document.getElementById('status');
+    const modeBtns = document.querySelectorAll('.mode-btn');
+
+    // 设置 canvas 尺寸与摄像头分辨率一致 (绘制用像素尺寸)
+    canvasEl.width  = CONFIG.CAMERA_WIDTH;
+    canvasEl.height = CONFIG.CAMERA_HEIGHT;
+
+    /* ========================================================
+     * 运动模式选择
+     * ====================================================== */
+    let currentMode = null;
+    modeBtns.forEach(btn => {
+      btn.addEventListener('click', () => {
+        modeBtns.forEach(b => b.classList.remove('active'));
+        btn.classList.add('active');
+        currentMode = btn.dataset.mode;
+        // 占位: 后续此处接入具体运动计数/纠正逻辑
+        console.log('[运动模式切换]', currentMode);
+      });
+    });
+
+    /* ========================================================
+     * 绘制: 摄像头画面 + 骨架
+     * ====================================================== */
+    function drawResults(results) {
+      const w = canvasEl.width;
+      const h = canvasEl.height;
+
+      ctx.save();
+      ctx.clearRect(0, 0, w, h);
+
+      // 绘制原始摄像头画面
+      ctx.drawImage(results.image, 0, 0, w, h);
+
+      if (results.poseLandmarks) {
+        // 绘制骨架连线 (使用 MediaPipe 官方 drawing_utils)
+        drawConnectors(ctx, results.poseLandmarks, POSE_CONNECTIONS, {
+          color: CONFIG.CONNECTION_COLOR,
+          lineWidth: CONFIG.CONNECTION_WIDTH,
+        });
+
+        // 绘制关键点 (手动过滤低可见度点)
+        ctx.fillStyle = CONFIG.LANDMARK_COLOR;
+        for (const lm of results.poseLandmarks) {
+          if ((lm.visibility ?? 1) < CONFIG.LANDMARK_VISIBILITY_THRESHOLD) continue;
+          ctx.beginPath();
+          ctx.arc(lm.x * w, lm.y * h, CONFIG.LANDMARK_RADIUS, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+
+      ctx.restore();
+    }
+
+    /* ========================================================
+     * 初始化 MediaPipe Pose
+     * ====================================================== */
+    const pose = new Pose({
+      locateFile: (file) =>
+        `https://cdn.jsdelivr.net/npm/@mediapipe/pose/${file}`,
+    });
+
+    pose.setOptions({
+      modelComplexity: CONFIG.MODEL_COMPLEXITY,
+      smoothLandmarks: true,
+      enableSegmentation: false,
+      minDetectionConfidence: CONFIG.MIN_DETECTION_CONFIDENCE,
+      minTrackingConfidence: CONFIG.MIN_TRACKING_CONFIDENCE,
+    });
+
+    // 强制使用 WebGL 后端 (MediaPipe 默认会优先选择 WebGL, 此处显式设置)
+    // MediaPipe Solutions 内部通过 WebGL2 进行 GPU 加速, 无需额外参数.
+    // 这里做一次 WebGL2 支持检查, 若不支持则提示.
+    (function ensureWebGL() {
+      const testCanvas = document.createElement('canvas');
+      const gl = testCanvas.getContext('webgl2') || testCanvas.getContext('webgl');
+      if (!gl) {
+        statusEl.textContent = '当前浏览器不支持 WebGL, 性能可能受限';
+        console.warn('[WebGL] 不可用, MediaPipe 将回退到 CPU');
+      } else {
+        console.log('[WebGL] 已启用:', gl.getParameter(gl.VERSION));
+      }
+    })();
+
+    pose.onResults(drawResults);
+
+    /* ========================================================
+     * 摄像头 + 帧率控制
+     * ====================================================== */
+    const MIN_FRAME_INTERVAL = 1000 / CONFIG.TARGET_FPS;
+    let lastFrameTime = 0;
+
+    async function startCamera() {
+      try {
+        statusEl.textContent = '正在请求摄像头权限…';
+        const stream = await navigator.mediaDevices.getUserMedia({
+          video: {
+            width:  { ideal: CONFIG.CAMERA_WIDTH },
+            height: { ideal: CONFIG.CAMERA_HEIGHT },
+            frameRate: { ideal: CONFIG.TARGET_FPS, max: CONFIG.TARGET_FPS },
+            facingMode: 'user',
+          },
+          audio: false,
+        });
+        videoEl.srcObject = stream;
+        await new Promise((resolve) => {
+          videoEl.onloadedmetadata = () => { videoEl.play(); resolve(); };
+        });
+
+        // 同步 canvas 内部像素尺寸为视频实际尺寸, 避免变形
+        canvasEl.width  = videoEl.videoWidth  || CONFIG.CAMERA_WIDTH;
+        canvasEl.height = videoEl.videoHeight || CONFIG.CAMERA_HEIGHT;
+
+        statusEl.textContent = '检测中 · ' + canvasEl.width + '×' + canvasEl.height;
+
+        // 启动推理循环 (使用 requestAnimationFrame 配合节流控制 30fps)
+        const loop = async (now) => {
+          if (now - lastFrameTime >= MIN_FRAME_INTERVAL) {
+            lastFrameTime = now;
+            try {
+              await pose.send({ image: videoEl });
+            } catch (e) {
+              console.error('[Pose.send]', e);
+            }
+          }
+          requestAnimationFrame(loop);
+        };
+        requestAnimationFrame(loop);
+      } catch (err) {
+        console.error('[摄像头启动失败]', err);
+        statusEl.textContent = '摄像头启动失败: ' + err.message;
+      }
+    }
+
+    // 启动
+    startCamera();
+  </script>
+</body>
+</html>
