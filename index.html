@@ -215,35 +215,40 @@
 
     /* ========================================================
      * 绘制: 摄像头画面 + 骨架
+     * 渲染与推理解耦:
+     *   - 渲染循环每帧都把视频画到 canvas, 保证画面立即可见.
+     *   - 推理结果到达后, 缓存最新关键点, 由渲染循环叠加绘制.
      * ====================================================== */
-    function drawResults(results) {
+    let latestLandmarks = null;   // 最新一次姿态推理结果
+    let inferBusy = false;        // 推理是否进行中, 避免帧堆积
+
+    function onPoseResults(results) {
+      latestLandmarks = results.poseLandmarks || null;
+      inferBusy = false;
+    }
+
+    function renderFrame() {
       const w = canvasEl.width;
       const h = canvasEl.height;
+      if (!w || !h) return;
 
-      ctx.save();
-      ctx.clearRect(0, 0, w, h);
+      // 1. 绘制原始视频帧 (始终执行, 与模型加载状态无关)
+      ctx.drawImage(videoEl, 0, 0, w, h);
 
-      // 绘制原始摄像头画面
-      ctx.drawImage(results.image, 0, 0, w, h);
-
-      if (results.poseLandmarks) {
-        // 绘制骨架连线 (使用 MediaPipe 官方 drawing_utils)
-        drawConnectors(ctx, results.poseLandmarks, POSE_CONNECTIONS, {
+      // 2. 若有最新姿态结果, 叠加骨架
+      if (latestLandmarks) {
+        drawConnectors(ctx, latestLandmarks, POSE_CONNECTIONS, {
           color: CONFIG.CONNECTION_COLOR,
           lineWidth: CONFIG.CONNECTION_WIDTH,
         });
-
-        // 绘制关键点 (手动过滤低可见度点)
         ctx.fillStyle = CONFIG.LANDMARK_COLOR;
-        for (const lm of results.poseLandmarks) {
+        for (const lm of latestLandmarks) {
           if ((lm.visibility ?? 1) < CONFIG.LANDMARK_VISIBILITY_THRESHOLD) continue;
           ctx.beginPath();
           ctx.arc(lm.x * w, lm.y * h, CONFIG.LANDMARK_RADIUS, 0, Math.PI * 2);
           ctx.fill();
         }
       }
-
-      ctx.restore();
     }
 
     /* ========================================================
@@ -276,13 +281,14 @@
       }
     })();
 
-    pose.onResults(drawResults);
+    pose.onResults(onPoseResults);
 
     /* ========================================================
-     * 摄像头 + 帧率控制
+     * 摄像头 + 双循环 (渲染循环 + 推理循环)
      * ====================================================== */
     const MIN_FRAME_INTERVAL = 1000 / CONFIG.TARGET_FPS;
-    let lastFrameTime = 0;
+    let lastInferTime = 0;
+    let modelReady = false;
 
     async function startCamera() {
       try {
@@ -297,32 +303,62 @@
           audio: false,
         });
         videoEl.srcObject = stream;
+
+        // 等待视频元数据 + 实际开始播放, 移动端 iOS Safari 需要 play() 显式调用
         await new Promise((resolve) => {
-          videoEl.onloadedmetadata = () => { videoEl.play(); resolve(); };
+          videoEl.onloadedmetadata = () => resolve();
         });
+        try { await videoEl.play(); } catch (e) { console.warn('[video.play]', e); }
 
         // 同步 canvas 内部像素尺寸为视频实际尺寸, 避免变形
         canvasEl.width  = videoEl.videoWidth  || CONFIG.CAMERA_WIDTH;
         canvasEl.height = videoEl.videoHeight || CONFIG.CAMERA_HEIGHT;
 
-        statusEl.textContent = '检测中 · ' + canvasEl.width + '×' + canvasEl.height;
+        statusEl.textContent = '画面已就绪, 正在加载姿态模型…';
 
-        // 启动推理循环 (使用 requestAnimationFrame 配合节流控制 30fps)
-        const loop = async (now) => {
-          if (now - lastFrameTime >= MIN_FRAME_INTERVAL) {
-            lastFrameTime = now;
+        // === 渲染循环: 立即开始, 保证画面无延迟显示 ===
+        const renderLoop = () => {
+          renderFrame();
+          requestAnimationFrame(renderLoop);
+        };
+        requestAnimationFrame(renderLoop);
+
+        // === 预热 MediaPipe 模型 (主动下载 WASM + 模型文件) ===
+        try {
+          await pose.initialize();
+          modelReady = true;
+          statusEl.textContent = '检测中 · ' + canvasEl.width + '×' + canvasEl.height;
+        } catch (e) {
+          console.error('[Pose.initialize]', e);
+          statusEl.textContent = '模型加载失败, 仅显示摄像头画面';
+          return;
+        }
+
+        // === 推理循环: 节流到目标帧率, 同时避免堆积 ===
+        const inferLoop = async () => {
+          const now = performance.now();
+          if (
+            modelReady &&
+            !inferBusy &&
+            videoEl.readyState >= 2 &&
+            now - lastInferTime >= MIN_FRAME_INTERVAL
+          ) {
+            lastInferTime = now;
+            inferBusy = true;
             try {
               await pose.send({ image: videoEl });
             } catch (e) {
               console.error('[Pose.send]', e);
+              inferBusy = false;
             }
           }
-          requestAnimationFrame(loop);
+          requestAnimationFrame(inferLoop);
         };
-        requestAnimationFrame(loop);
+        requestAnimationFrame(inferLoop);
       } catch (err) {
         console.error('[摄像头启动失败]', err);
-        statusEl.textContent = '摄像头启动失败: ' + err.message;
+        statusEl.textContent = '摄像头启动失败: ' + err.message +
+          ' (请确认使用 HTTPS 访问并已授予摄像头权限)';
       }
     }
 
